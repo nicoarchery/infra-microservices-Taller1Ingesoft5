@@ -1,0 +1,9 @@
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "centralus"
+name_prefix     = "mtt1"
+environment     = "staging"
+
+address_space                = ["10.20.0.0/16"]
+aks_subnet_cidr              = "10.20.1.0/24"
+apps_subnet_cidr             = "10.20.2.0/24"
+private_endpoints_subnet_cidr = "10.20.3.0/24"

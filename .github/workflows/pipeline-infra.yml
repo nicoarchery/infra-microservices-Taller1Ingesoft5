@@ -1,0 +1,532 @@
+# Pipeline de Infraestructura como Código (IaC) con Terraform en Azure
+# Gestiona la infraestructura de AKS, redes, bases de datos y recursos compartidos
+
+name: Terraform Infrastructure Pipeline
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - 'fix/**'
+      - develop
+      - staging
+      - main
+  pull_request:
+    branches:
+      - develop
+      - staging
+      - main
+
+# Variables de entorno globales
+env:
+  TF_VERSION: "1.6.6"
+  ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+  ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  # ============================================================================
+  # JOB 1: VALIDATE - Validación de código Terraform
+  # Inicializa backend, valida sintaxis y verifica formato
+  # ============================================================================
+  validate:
+    name: Validate - Validación de Terraform
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        environment: [dev, staging, prod]
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3.0.0
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Verificar formato de Terraform (terraform fmt)
+        run: |
+          echo "Verificando formato de archivos Terraform..."
+          terraform fmt -check -recursive
+          
+          if [ $? -ne 0 ]; then
+            echo "❌ Error: Archivos Terraform no están formateados correctamente"
+            echo "Ejecuta 'terraform fmt -recursive' localmente y sube los cambios"
+            exit 1
+          fi
+          echo "✅ Formato de Terraform correcto"
+
+      - name: Terraform Init (descargar providers y módulos)
+        run: |
+          echo "Inicializando Terraform en el ambiente ${{ matrix.environment }}..."
+          terraform -chdir=environments/${{ matrix.environment }} init -backend=false
+
+      - name: Terraform Validate (sintaxis y referencias)
+        run: |
+          echo "Validando código Terraform en el ambiente ${{ matrix.environment }}..."
+          terraform -chdir=environments/${{ matrix.environment }} validate
+          
+          if [ $? -eq 0 ]; then
+            echo "✅ Código Terraform válido"
+          else
+            echo "❌ Errores de validación en Terraform"
+            exit 1
+          fi
+
+      - name: Scan de seguridad con Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform
+          output_format: cli
+          soft_fail: true
+
+  # ============================================================================
+  # JOB 2: PLAN - Planificación de cambios de infraestructura
+  # Genera el plan y lo guarda como artefacto para revisión
+  # ============================================================================
+  plan:
+    name: Plan - Planificación de Terraform
+    needs: validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        environment: [dev, staging, prod]
+    environment:
+      name: ${{ matrix.environment }}
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3.0.0
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configurar workspace según ambiente
+        run: |
+          if [ "${{ matrix.environment }}" == "dev" ]; then
+            echo "TF_WORKSPACE=dev" >> $GITHUB_ENV
+            echo "BACKEND_KEY=dev/terraform.tfstate" >> $GITHUB_ENV
+          elif [ "${{ matrix.environment }}" == "staging" ]; then
+            echo "TF_WORKSPACE=staging" >> $GITHUB_ENV
+            echo "BACKEND_KEY=staging/terraform.tfstate" >> $GITHUB_ENV
+          else
+            echo "TF_WORKSPACE=prod" >> $GITHUB_ENV
+            echo "BACKEND_KEY=prod/terraform.tfstate" >> $GITHUB_ENV
+          fi
+
+      - name: Terraform Init con backend remoto (Azure Blob Storage)
+        run: |
+          echo "Inicializando backend remoto en Azure Blob Storage..."
+          
+          # Crear archivo de configuración de backend dinámicamente
+          cat > environments/${{ matrix.environment }}/backend.tf <<EOF
+          terraform {
+            backend "azurerm" {
+              resource_group_name  = "tfstate-rg"
+              storage_account_name = "tfstate${{ secrets.ARM_SUBSCRIPTION_ID }}"
+              container_name       = "tfstate"
+              key                  = "${{ env.BACKEND_KEY }}"
+              use_oidc             = true
+            }
+          }
+          EOF
+          
+          terraform -chdir=environments/${{ matrix.environment }} init
+
+      - name: Seleccionar workspace de Terraform
+        run: |
+          echo "Seleccionando workspace: ${{ env.TF_WORKSPACE }}"
+          terraform -chdir=environments/${{ matrix.environment }} workspace select ${{ env.TF_WORKSPACE }} || terraform -chdir=environments/${{ matrix.environment }} workspace new ${{ env.TF_WORKSPACE }}
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          echo "Ejecutando terraform plan para ambiente ${{ matrix.environment }}..."
+          
+          # Exportar plan a archivo para review y aplicación posterior
+          terraform -chdir=environments/${{ matrix.environment }} plan -out=tfplan-${{ matrix.environment }} \
+            -var="environment=${{ matrix.environment }}" \
+            -var="subscription_id=${{ secrets.ARM_SUBSCRIPTION_ID }}" \
+            -detailed-exitcode \
+            2>&1 | tee environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt
+          
+          PLAN_EXIT_CODE=${PIPESTATUS[0]}
+          
+          # Códigos de salida de terraform plan:
+          # 0 = Succeeded with empty diff (no changes)
+          # 1 = Error
+          # 2 = Succeeded with non-empty diff (changes present)
+          
+          echo "plan_exit_code=${PLAN_EXIT_CODE}" >> $GITHUB_OUTPUT
+          
+          if [ $PLAN_EXIT_CODE -eq 0 ]; then
+            echo "✅ No hay cambios en la infraestructura"
+          elif [ $PLAN_EXIT_CODE -eq 2 ]; then
+            echo "✅ Hay cambios pendientes en la infraestructura"
+          else
+            echo "❌ Error al ejecutar terraform plan"
+            exit 1
+          fi
+
+      - name: Generar resumen del plan
+        id: summary
+        run: |
+          echo "Generando resumen de cambios..."
+          
+          # Extraer número de recursos a crear/modificar/eliminar
+          ADD=$(grep -oP '\+\s*\K[0-9]+' environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt | tail -1 || echo "0")
+          CHANGE=$(grep -oP '~\s*\K[0-9]+' environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt | tail -1 || echo "0")
+          DESTROY=$(grep -oP '-\s*\K[0-9]+' environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt | tail -1 || echo "0")
+          
+          echo "add=${ADD:-0}" >> $GITHUB_OUTPUT
+          echo "change=${CHANGE:-0}" >> $GITHUB_OUTPUT
+          echo "destroy=${DESTROY:-0}" >> $GITHUB_OUTPUT
+
+      - name: Upload del plan como artefacto
+        uses: actions/upload-artifact@v4.0.0
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}/tfplan-${{ matrix.environment }}
+          retention-days: 30
+
+      - name: Upload del output del plan
+        uses: actions/upload-artifact@v4.0.0
+        with:
+          name: plan-output-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt
+          retention-days: 30
+
+      - name: Comentar en PR con resumen del plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const planOutput = fs.readFileSync('environments/${{ matrix.environment }}/plan-output-${{ matrix.environment }}.txt', 'utf8');
+            
+            // Extraer solo la sección de cambios (después de "Terraform will perform the following actions:")
+            const changesMatch = planOutput.match(/Terraform will perform the following actions:[\s\S]*?(?=Plan:|$)/);
+            const changesSection = changesMatch ? changesMatch[0] : 'No hay cambios detallados disponibles';
+            
+            // Limitar a 65000 caracteres (límite de GitHub)
+            const truncatedOutput = changesSection.length > 60000 
+              ? changesSection.substring(0, 60000) + '\n\n... (truncado, ver artefacto completo)' 
+              : changesSection;
+            
+            const body = `## 🏗️ Terraform Plan - Ambiente: ${{ matrix.environment }}
+            
+            **Resumen de cambios:**
+            - 🟢 Crear: ${{ steps.summary.outputs.add || 0 }}
+            - 🟡 Modificar: ${{ steps.summary.outputs.change || 0 }}
+            - 🔴 Destruir: ${{ steps.summary.outputs.destroy || 0 }}
+            
+            <details>
+            <summary>Ver detalle completo del plan</summary>
+            
+            \`\`\`hcl
+            ${truncatedOutput}
+            \`\`\`
+            
+            </details>
+            
+            **Commit:** ${{ github.sha }}
+            **Autor:** @${{ github.actor }}
+            `;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+  # ============================================================================
+  # JOB 3: APPLY STAGING
+  # Aplica los cambios en el ambiente de staging automáticamente
+  # Solo se ejecuta en pushes a la rama staging
+  # ============================================================================
+  apply-staging:
+    name: Apply - Staging
+    needs: [validate, plan]
+    if: github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    environment:
+      name: staging
+      url: https://staging.${{ secrets.AKS_CLUSTER_NAME }}.cloudapp.azure.com
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3.0.0
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Descargar plan de staging
+        uses: actions/download-artifact@v4.0.0
+        with:
+          name: tfplan-staging
+          path: environments/staging
+
+      - name: Terraform Init con backend remoto
+        run: |
+          cat > environments/staging/backend.tf <<EOF
+          terraform {
+            backend "azurerm" {
+              resource_group_name  = "tfstate-rg"
+              storage_account_name = "tfstate${{ secrets.ARM_SUBSCRIPTION_ID }}"
+              container_name       = "tfstate"
+              key                  = "staging/terraform.tfstate"
+              use_oidc             = true
+            }
+          }
+          EOF
+          
+          terraform -chdir=environments/staging init
+
+      - name: Seleccionar workspace staging
+        run: terraform -chdir=environments/staging workspace select staging || terraform -chdir=environments/staging workspace new staging
+
+      - name: Terraform Apply en Staging
+        run: |
+          echo "Aplicando cambios en ambiente STAGING..."
+          terraform -chdir=environments/staging apply -auto-approve tfplan-staging
+          
+          if [ $? -eq 0 ]; then
+            echo "✅ Infraestructura aplicada exitosamente en staging"
+          else
+            echo "❌ Error al aplicar infraestructura en staging"
+            exit 1
+          fi
+
+      - name: Exportar outputs de Terraform
+        run: |
+          echo "Recopilando outputs del despliegue..."
+          terraform -chdir=environments/staging output -json > environments/staging/terraform-outputs-staging.json || echo "{}"
+
+      - name: Upload de outputs
+        uses: actions/upload-artifact@v4.0.0
+        with:
+          name: terraform-outputs-staging
+          path: environments/staging/terraform-outputs-staging.json
+          retention-days: 30
+
+      - name: Notificación de éxito
+        if: success()
+        run: |
+          echo "🚀 Infraestructura de staging actualizada exitosamente"
+          echo "Timestamp: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+
+  # ============================================================================
+  # JOB 4: APPROVAL GATE
+  # Paso de aprobación manual obligatorio antes de producción
+  # Solo se ejecuta en pushes a main
+  # ============================================================================
+  approval-gate:
+    name: Approval - Aprobación para Producción
+    needs: [validate, plan]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    environment:
+      name: production-approval
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4.1.1
+
+      - name: Descargar plan de producción
+        uses: actions/download-artifact@v4.0.0
+        with:
+          name: tfplan-prod
+          path: environments/prod
+
+      - name: Mostrar resumen para aprobación
+        run: |
+          echo "=========================================="
+          echo "SOLICITUD DE APROBACIÓN PARA PRODUCCIÓN"
+          echo "=========================================="
+          echo "Branch: ${{ github.ref_name }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Autor: ${{ github.actor }}"
+          echo "Timestamp: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          echo "=========================================="
+          echo ""
+          echo "⚠️  IMPORTANTE: Revisa el artefacto 'plan-output-prod'"
+          echo "antes de aprobar este despliegue."
+          echo ""
+          echo "Para aprobar, ve a:"
+          echo "Settings -> Environments -> production -> Required reviewers"
+
+  # ============================================================================
+  # JOB 5: APPLY PRODUCCIÓN
+  # Aplica los cambios en producción después de aprobación manual
+  # Solo se ejecuta en pushes a main y después de aprobación
+  # ============================================================================
+  apply-prod:
+    name: Apply - Producción
+    needs: [validate, plan, approval-gate]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    environment:
+      name: production
+      url: https://prod.${{ secrets.AKS_CLUSTER_NAME }}.cloudapp.azure.com
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4.1.1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3.0.0
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Descargar plan de producción
+        uses: actions/download-artifact@v4.0.0
+        with:
+          name: tfplan-prod
+          path: environments/prod
+
+      - name: Backup del estado actual
+        run: |
+          echo "Creando backup del estado actual..."
+          cat > environments/prod/backend.tf <<EOF
+          terraform {
+            backend "azurerm" {
+              resource_group_name  = "tfstate-rg"
+              storage_account_name = "tfstate${{ secrets.ARM_SUBSCRIPTION_ID }}"
+              container_name       = "tfstate"
+              key                  = "prod/terraform.tfstate"
+              use_oidc             = true
+            }
+          }
+          EOF
+          
+          terraform -chdir=environments/prod init
+          terraform -chdir=environments/prod workspace select prod || terraform -chdir=environments/prod workspace new prod
+          
+          # Backup del estado actual
+          terraform -chdir=environments/prod state pull > environments/prod/terraform-state-backup-$(date +%Y%m%d-%H%M%S).json
+          
+          # Upload del backup
+          echo "Backup del estado creado"
+
+      - name: Terraform Apply en Producción
+        id: apply
+        run: |
+          echo "=========================================="
+          echo "APLICANDO CAMBIOS EN PRODUCCIÓN"
+          echo "=========================================="
+          echo "Timestamp inicio: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          echo ""
+          
+          # Ejecutar apply con timeout extendido
+          timeout 1200 terraform -chdir=environments/prod apply -auto-approve tfplan-prod
+          APPLY_EXIT_CODE=$?
+          
+          if [ $APPLY_EXIT_CODE -eq 0 ]; then
+            echo "✅ Infraestructura de producción actualizada exitosamente"
+            echo "exit_code=0" >> $GITHUB_OUTPUT
+          elif [ $APPLY_EXIT_CODE -eq 124 ]; then
+            echo "❌ Timeout: La aplicación tomó más de 20 minutos"
+            exit 1
+          else
+            echo "❌ Error al aplicar infraestructura en producción"
+            exit 1
+          fi
+
+      - name: Exportar outputs de Terraform
+        if: steps.apply.outputs.exit_code == '0'
+        run: |
+          terraform -chdir=environments/prod output -json > environments/prod/terraform-outputs-prod.json || echo "{}"
+
+      - name: Upload de outputs de producción
+        if: steps.apply.outputs.exit_code == '0'
+        uses: actions/upload-artifact@v4.0.0
+        with:
+          name: terraform-outputs-prod
+          path: environments/prod/terraform-outputs-prod.json
+          retention-days: 90
+
+      - name: Notificación de éxito en producción
+        if: success()
+        run: |
+          echo "=========================================="
+          echo "🚀 DESPLIEGUE A PRODUCCIÓN EXITOSO"
+          echo "=========================================="
+          echo "Commit: ${{ github.sha }}"
+          echo "Aprobado por: ${{ github.actor }}"
+          echo "Timestamp fin: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          echo "=========================================="
+
+      - name: Notificación de fallo
+        if: failure()
+        run: |
+          echo "=========================================="
+          echo "❌ DESPLIEGUE A PRODUCCIÓN FALLIDO"
+          echo "=========================================="
+          echo "Revisa los logs del job apply-prod"
+          echo "Considera ejecutar 'terraform rollback' manualmente"
+          exit 1
+
+  # ============================================================================
+  # JOB 6: NOTIFICACIÓN FINAL
+  # ============================================================================
+  notify:
+    name: Notificación Final
+    needs: [validate, plan, apply-staging, apply-prod]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Resumen de ejecución del pipeline de infraestructura
+        run: |
+          echo "=========================================="
+          echo "RESUMEN PIPELINE DE INFRAESTRUCTURA"
+          echo "=========================================="
+          echo "Branch: ${{ github.ref_name }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Autor: ${{ github.actor }}"
+          echo "------------------------------------------"
+          
+          VALIDATE_STATUS="${{ needs.validate.result }}"
+          PLAN_STATUS="${{ needs.plan.result }}"
+          
+          echo "Validate: ${VALIDATE_STATUS}"
+          echo "Plan:     ${PLAN_STATUS}"
+          
+          if [ "${{ github.ref }}" == "refs/heads/staging" ]; then
+            APPLY_STATUS="${{ needs.apply-staging.result }}"
+            echo "Apply Staging: ${APPLY_STATUS}"
+          fi
+          
+          if [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            APPROVAL_STATUS="${{ needs.approval-gate.result }}"
+            APPLY_STATUS="${{ needs.apply-prod.result }}"
+            echo "Approval Gate: ${APPROVAL_STATUS}"
+            echo "Apply Prod:    ${APPLY_STATUS}"
+          fi
+          
+          echo "=========================================="
+          
+          # Determinar éxito general
+          if [ "$VALIDATE_STATUS" == "success" ] && [ "$PLAN_STATUS" == "success" ]; then
+            echo "✅ PIPELINE DE INFRAESTRUCTURA EXITOSO"
+          else
+            echo "❌ PIPELINE DE INFRAESTRUCTURA FALLIDO"
+            exit 1
+          fi
